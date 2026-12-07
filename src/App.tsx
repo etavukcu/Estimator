@@ -18,6 +18,7 @@ import jsPDF from 'jspdf'
 import logo from './assets/peaceful-haven-logo.svg'
 import { insertConsultationRequest, notifyLead } from './lib/supabaseClient'
 import { applyPermitsAndPlansAllowance } from './lib/permitsAllowance'
+import { advancePdfCursor, LETTER_PDF_BOUNDS } from './lib/pdfLayout'
 
 type TierKey = 'good' | 'better' | 'best'
 
@@ -2508,13 +2509,38 @@ export default function App() {
     if (!project || !activeTier || !estimate) return
     const pdf = new jsPDF({ unit: 'pt', format: 'letter' })
     const marginX = 48
-    let y = 52
+    const bounds = {
+      ...LETTER_PDF_BOUNDS,
+      pageHeight: pdf.internal.pageSize.getHeight(),
+    }
+    let y = bounds.top
+    const continuePage = () => {
+      pdf.addPage()
+      y = bounds.top
+      pdf.setTextColor(31, 42, 55)
+    }
+    const reserve = (needed: number) => {
+      const next = advancePdfCursor(y, needed, bounds)
+      if (next.newPage) continuePage()
+    }
     const writeLine = (text: string, size = 11, gap = 18) => {
       pdf.setFont('helvetica', 'normal')
       pdf.setFontSize(size)
-      const lines = pdf.splitTextToSize(text, 520)
-      pdf.text(lines, marginX, y)
-      y += lines.length * gap
+      pdf.setTextColor(31, 42, 55)
+      const lines = pdf.splitTextToSize(text, 520) as string[]
+      for (const line of lines) {
+        reserve(gap)
+        pdf.text(line, marginX, y)
+        y += gap
+      }
+    }
+    const writeHeading = (text: string) => {
+      reserve(36)
+      pdf.setFont('helvetica', 'bold')
+      pdf.setFontSize(13)
+      pdf.setTextColor(31, 42, 55)
+      pdf.text(text, marginX, y)
+      y += 20
     }
     pdf.setFillColor(31, 42, 55)
     pdf.roundedRect(36, 28, 540, 88, 16, 16, 'F')
@@ -2548,16 +2574,10 @@ export default function App() {
     pdf.text(rangeLines, 552, y + 40, { align: 'right' })
     y += 130
     pdf.setTextColor(31, 42, 55)
-    pdf.setFont('helvetica', 'bold')
-    pdf.setFontSize(13)
-    pdf.text('Selections', marginX, y)
-    y += 20
+    writeHeading('Selections')
     estimateSummary.selections.forEach((item) => writeLine(`${item.section} - ${item.answer}`))
     y += 8
-    pdf.setFont('helvetica', 'bold')
-    pdf.setFontSize(13)
-    pdf.text('Important Note', marginX, y)
-    y += 20
+    writeHeading('Important Note')
     const planningNote = project.id === 'bathroom'
       ? bathroomHasFallbackSelections
         ? bathroomFallbackConfidenceMessage
@@ -2570,10 +2590,7 @@ export default function App() {
     writeLine(`${planningNote} ${PERMITS_ALLOWANCE_SENTENCE}`, 11, 16)
     if (lead.notes) {
       y += 8
-      pdf.setFont('helvetica', 'bold')
-      pdf.setFontSize(13)
-      pdf.text('Client Notes', marginX, y)
-      y += 20
+      writeHeading('Client Notes')
       writeLine(lead.notes, 11, 16)
     }
     pdf.save(`peaceful-haven-${project.id}-estimate.pdf`)
