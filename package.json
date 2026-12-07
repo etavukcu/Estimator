@@ -11,7 +11,7 @@
     "dev:client": "vite",
     "dev:server": "node server/index.mjs",
     "start": "npm run build && npm run dev:server",
-    "test": "node --test lib/leadNotification.test.mjs lib/supabaseKeepalive.test.mjs",
+    "test": "node --experimental-strip-types --test lib/leadNotification.test.mjs lib/supabaseKeepalive.test.mjs src/lib/permitsAllowance.test.ts src/lib/pdfLayout.test.ts",
     "test:lead-email": "node --test lib/leadNotification.test.mjs"
   },
   "dependencies": {

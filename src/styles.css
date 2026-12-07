@@ -988,6 +988,47 @@ a.btn { text-decoration: none; }
   line-height: 1.45;
 }
 .results-company-foot a { color: #365D87; }
+.site-prep-list {
+  display: grid;
+  gap: 22px;
+  margin-top: 8px;
+}
+.site-prep-group,
+.site-prep-subgroups {
+  display: grid;
+  gap: 14px;
+}
+.site-prep-field {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+.site-prep-field legend,
+.site-prep-label {
+  font-size: 16px;
+  font-weight: 700;
+  color: #1F2A37;
+  padding: 0;
+  margin: 0 0 6px;
+  line-height: 1.35;
+}
+.site-prep-hint {
+  margin: 0 0 10px;
+  color: #57534e;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.site-prep .results-chip {
+  min-height: 44px;
+  font-size: 15px;
+}
+.site-prep .textarea {
+  font-size: 16px;
+  min-height: 88px;
+  margin-top: 4px;
+}
+
 .results-start-over {
   border-color: transparent !important;
   background: transparent;

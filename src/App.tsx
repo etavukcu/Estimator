@@ -17,6 +17,8 @@ import {
 import jsPDF from 'jspdf'
 import logo from './assets/peaceful-haven-logo.svg'
 import { insertConsultationRequest, notifyLead } from './lib/supabaseClient'
+import { applyPermitsAndPlansAllowance } from './lib/permitsAllowance'
+import { advancePdfCursor, LETTER_PDF_BOUNDS } from './lib/pdfLayout'
 
 type TierKey = 'good' | 'better' | 'best'
 
@@ -49,12 +51,23 @@ type Project = {
   sections: Section[]
 }
 
+type SiteDetails = {
+  electricalPanelSize: string
+  plansDrawings: string
+  siteSlope: string
+  siteAccess: string
+  dumpsterRoom: string
+  ownerSuppliedFinishes: string
+  ownerSuppliedItems: string
+}
+
 type EstimateSummary = {
   projectType: string
   finishLevel: string
   estimatedRange: string
   selections: Array<{ section: string; question: string; answer: string }>
   preparedFor: string
+  siteDetails: SiteDetails
 }
 
 type EstimateResult = {
@@ -127,14 +140,16 @@ const TIER_GATE_COPY: Record<TierKey, { short: string; detail: string }> = {
   },
 }
 
+const PERMITS_ALLOWANCE_SENTENCE = 'Permits and plans are included as an allowance.'
+
 const GATE_INCLUDED = [
   'Labor & installation',
   'Typical finishes & allowances',
   'Standard fixtures at your finish level',
+  'Permits & plans (included as an allowance)',
 ]
 
 const GATE_EXCLUDED = [
-  'Permits & design fees',
   'Hidden structural surprises',
   'Sales tax & site unknowns',
 ]
@@ -143,15 +158,106 @@ const RESULTS_INCLUDED = [
   'Labor & project management',
   'Typical finishes & allowances at your level',
   'Standard fixture install',
+  'Permits & plans (included as an allowance)',
 ]
 
 const RESULTS_EXCLUDED = [
-  'Permits & design fees',
   'Hidden structural / electrical surprises',
   'Sales tax & site unknowns',
 ]
 
 const RESULTS_TIMING_OPTIONS = ['ASAP', '1–3 months', 'Exploring'] as const
+
+type SiteIntake = {
+  panelSize: string
+  plansStatus: string
+  siteSlope: string
+  siteAccess: string
+  dumpsterRoom: string
+  ownerSupplied: string
+  ownerSuppliedItems: string
+}
+
+const EMPTY_SITE_INTAKE: SiteIntake = {
+  panelSize: '',
+  plansStatus: '',
+  siteSlope: '',
+  siteAccess: '',
+  dumpsterRoom: '',
+  ownerSupplied: '',
+  ownerSuppliedItems: '',
+}
+
+const PANEL_SIZE_OPTIONS = [
+  { value: '100a', label: '100A' },
+  { value: '150a', label: '150A' },
+  { value: '200a', label: '200A' },
+  { value: 'not_sure', label: 'Not sure' },
+] as const
+
+const PLANS_OPTIONS = [
+  { value: 'architect', label: 'Yes — architect drawings' },
+  { value: 'sketch', label: 'Rough sketch' },
+  { value: 'none', label: 'No drawings yet' },
+] as const
+
+const SLOPE_OPTIONS = [
+  { value: 'flat', label: 'Flat' },
+  { value: 'moderate', label: 'Moderate slope' },
+  { value: 'steep', label: 'Steep / hillside' },
+  { value: 'not_sure', label: 'Not sure' },
+] as const
+
+const ACCESS_OPTIONS = [
+  { value: 'easy', label: 'Easy driveway access' },
+  { value: 'tight', label: 'Tight access' },
+  { value: 'not_sure', label: 'Not sure' },
+] as const
+
+const DUMPSTER_OPTIONS = [
+  { value: 'yes', label: 'Yes, room for a dumpster' },
+  { value: 'no', label: 'No room for a dumpster' },
+  { value: 'not_sure', label: 'Not sure' },
+] as const
+
+const OWNER_SUPPLIED_OPTIONS = [
+  { value: 'none', label: 'None' },
+  { value: 'some', label: 'Some' },
+  { value: 'most', label: 'Most' },
+] as const
+
+function optionLabel(options: readonly { value: string; label: string }[], value: string) {
+  return options.find((option) => option.value === value)?.label || ''
+}
+
+function buildSiteDetails(intake: SiteIntake): SiteDetails {
+  return {
+    electricalPanelSize: optionLabel(PANEL_SIZE_OPTIONS, intake.panelSize),
+    plansDrawings: optionLabel(PLANS_OPTIONS, intake.plansStatus),
+    siteSlope: optionLabel(SLOPE_OPTIONS, intake.siteSlope),
+    siteAccess: optionLabel(ACCESS_OPTIONS, intake.siteAccess),
+    dumpsterRoom: optionLabel(DUMPSTER_OPTIONS, intake.dumpsterRoom),
+    ownerSuppliedFinishes: optionLabel(OWNER_SUPPLIED_OPTIONS, intake.ownerSupplied),
+    ownerSuppliedItems: intake.ownerSuppliedItems.trim().slice(0, 500),
+  }
+}
+
+function siteIntakeSelections(intake: SiteIntake) {
+  const details = buildSiteDetails(intake)
+  const rows: Array<{ section: string; question: string; answer: string }> = []
+  const push = (section: string, question: string, answer: string) => {
+    if (!answer) return
+    rows.push({ section, question, answer })
+  }
+  push('Electrical panel', 'What size is your electrical panel?', details.electricalPanelSize)
+  push('Plans / drawings', 'Do you already have plans or drawings?', details.plansDrawings)
+  push('Site slope', 'How would you describe the site slope?', details.siteSlope)
+  push('Site access', 'How is driveway access?', details.siteAccess)
+  push('Dumpster', 'Is there room for a dumpster?', details.dumpsterRoom)
+  push('Owner-supplied finishes', 'Will you supply finishes or fixtures?', details.ownerSuppliedFinishes)
+  push('Owner-supplied items', 'Which finishes or fixtures are you supplying?', details.ownerSuppliedItems)
+  return rows
+}
 
 const COMPANY_ADDRESS = '5519 TN-153 #4, Hixson, TN 37343'
 
@@ -675,17 +781,6 @@ const PROJECTS: Project[] = [
             ],
           },
           {
-            id: 'permitDesignScope',
-            label: 'Will permits / design / engineering likely be needed?',
-            options: [
-              { value: 'basic_permit_only', label: 'Basic permit only', adj: [0, 0] },
-              { value: 'permit_plus_plans', label: 'Permit + plans', adj: [0, 0] },
-              { value: 'permit_architect_engineer', label: 'Permit + architect / engineer', adj: [0, 0] },
-              { value: 'full_design_engineering', label: 'Full design + engineering package', adj: [0, 0] },
-              { value: 'not_sure', label: 'Not Sure', adj: [0, 0] },
-            ],
-          },
-          {
             id: 'siteDifficulty',
             label: 'What best describes the site / build difficulty?',
             options: [
@@ -1131,13 +1226,6 @@ const additionPricing = {
     good_visual_match: [7000, 22000],
     premium_seamless_match: [22000, 65000],
     not_sure: [8000, 26000],
-  },
-  permitDesignAdjustments: {
-    basic_permit_only: [2500, 6500],
-    permit_plus_plans: [8000, 20000],
-    permit_architect_engineer: [17000, 42000],
-    full_design_engineering: [28000, 70000],
-    not_sure: [10000, 28000],
   },
   siteDifficultyMultiplier: {
     easy_access: [1, 1.02],
@@ -1631,6 +1719,23 @@ function applyProjectMinimums(projectId: string, calculatedMin: number, calculat
   return { finalMin, finalMax, isMinimumApplied: finalMin === projectMinimum }
 }
 
+function presentEstimate(
+  low: number,
+  high: number,
+  summary: EstimateResult['summary'],
+  inferredTier: TierKey,
+  isMinimumApplied?: boolean,
+): EstimateResult {
+  const allowed = applyPermitsAndPlansAllowance(low, high)
+  return {
+    low: allowed.low,
+    high: allowed.high,
+    summary,
+    inferredTier,
+    isMinimumApplied,
+  }
+}
+
 function calculateEstimate(project: Project | undefined, tier: string, answers: Record<string, string>) {
   if (!project) return null
   if (project.id === 'kitchen') {
@@ -1658,7 +1763,7 @@ function calculateEstimate(project: Project | undefined, tier: string, answers: 
       summary.push({ section: question.sectionTitle, question: question.label, answer: option.label })
     }
     const { finalMin, finalMax, isMinimumApplied } = applyProjectMinimums(project.id, finalLow, Math.max(finalHigh, finalLow + 500))
-    return { low: finalMin, high: Math.max(finalMax, finalMin + 500), summary, inferredTier: kitchenTier, isMinimumApplied }
+    return presentEstimate(finalMin, Math.max(finalMax, finalMin + 500), summary, kitchenTier, isMinimumApplied)
   }
   if (project.id === 'bathroom') {
     const [typeLow, typeHigh] = getAnsweredAdderValue(bathroomPricing.typeAdders, answers.bathroomType, 'full_bathroom')
@@ -1684,7 +1789,7 @@ function calculateEstimate(project: Project | undefined, tier: string, answers: 
       summary.push({ section: question.sectionTitle, question: question.label, answer: getBathroomSummaryLabel(question.id, value, option.label) })
     }
     const { finalMin, finalMax, isMinimumApplied } = applyProjectMinimums(project.id, finalLow, finalHigh)
-    return { low: finalMin, high: Math.max(finalMax, finalMin + 500), summary, inferredTier: inferBathroomTier(answers), isMinimumApplied }
+    return presentEstimate(finalMin, Math.max(finalMax, finalMin + 500), summary, inferBathroomTier(answers), isMinimumApplied)
   }
   if (project.id === 'suite') {
     const [sizeLow, sizeHigh] = getAnsweredAdderValue(suitePricing.sizeAdders, answers.suiteSize, 'not_sure')
@@ -1711,7 +1816,7 @@ function calculateEstimate(project: Project | undefined, tier: string, answers: 
     }
 
     const { finalMin, finalMax, isMinimumApplied } = applyProjectMinimums(project.id, finalLow, finalHigh)
-    return { low: finalMin, high: Math.max(finalMax, finalMin + 1000), summary, inferredTier: inferSuiteTier(answers), isMinimumApplied }
+    return presentEstimate(finalMin, Math.max(finalMax, finalMin + 1000), summary, inferSuiteTier(answers), isMinimumApplied)
   }
   if (project.id === 'addition') {
     const resolvedAdditionType = getAdditionTypeForPricing(answers)
@@ -1731,9 +1836,8 @@ function calculateEstimate(project: Project | undefined, tier: string, answers: 
     const [structuralMin, structuralMax] = getAnsweredAdditionValue(additionPricing.structuralAdjustments, answers.structuralScope, 'not_sure')
     const [exteriorMin, exteriorMax] = getAnsweredAdditionValue(additionPricing.exteriorAdjustments, answers.exteriorScope, 'not_sure')
     const [matchMin, matchMax] = getAnsweredAdditionValue(additionPricing.matchAdjustments, answers.matchQuality, 'not_sure')
-    const [permitMin, permitMax] = getAnsweredAdditionValue(additionPricing.permitDesignAdjustments, answers.permitDesignScope, 'not_sure')
-    rawMin += plumbingMin + hvacMin + structuralMin + exteriorMin + matchMin + permitMin
-    rawMax += plumbingMax + hvacMax + structuralMax + exteriorMax + matchMax + permitMax
+    rawMin += plumbingMin + hvacMin + structuralMin + exteriorMin + matchMin
+    rawMax += plumbingMax + hvacMax + structuralMax + exteriorMax + matchMax
 
     const conditionalKeys = Object.keys(additionPricing.conditionalAdjustments) as Array<keyof typeof additionPricing.conditionalAdjustments>
     for (const key of conditionalKeys) {
@@ -1761,10 +1865,11 @@ function calculateEstimate(project: Project | undefined, tier: string, answers: 
       summary.push({ section: question.sectionTitle, question: question.label, answer: getAdditionSummaryLabel(question.id, value, option.label) })
     }
 
-    const midpoint = (finalLow + finalHigh) / 2
-    const inferredTier: TierKey = midpoint > 240000 ? 'best' : midpoint > 130000 ? 'better' : 'good'
     const { finalMin, finalMax, isMinimumApplied } = applyProjectMinimums(project.id, finalLow, finalHigh)
-    return { low: finalMin, high: Math.max(finalMax, finalMin + 1000), summary, inferredTier, isMinimumApplied }
+    const presented = presentEstimate(finalMin, Math.max(finalMax, finalMin + 1000), summary, 'better', isMinimumApplied)
+    const midpoint = (presented.low + presented.high) / 2
+    const inferredTier: TierKey = midpoint > 240000 ? 'best' : midpoint > 130000 ? 'better' : 'good'
+    return { ...presented, inferredTier }
   }
   if (!tier) return null
   const [baseLow, baseHigh] = project.baseRanges[tier as TierKey] || [0, 0]
@@ -1782,17 +1887,24 @@ function calculateEstimate(project: Project | undefined, tier: string, answers: 
     summary.push({ section: question.sectionTitle, question: question.label, answer: option.label })
   }
 
-  return { low, high, summary, inferredTier: tier as TierKey }
+  return presentEstimate(low, high, summary, tier as TierKey)
 }
 
-function buildEstimateSummary(project: Project | undefined, tier: string, estimate: EstimateResult | null, leadName: string): EstimateSummary {
+function buildEstimateSummary(
+  project: Project | undefined,
+  tier: string,
+  estimate: EstimateResult | null,
+  leadName: string,
+  siteIntake: SiteIntake,
+): EstimateSummary {
   const inferredTier = estimate?.inferredTier || (tier as TierKey)
   return {
     projectType: project?.name || 'Not selected',
     finishLevel: inferredTier ? TIERS[inferredTier].label : 'Not selected',
     estimatedRange: estimate ? rangeToText([estimate.low, estimate.high]) : 'Not available',
-    selections: estimate?.summary || [],
+    selections: [...(estimate?.summary || []), ...siteIntakeSelections(siteIntake)],
     preparedFor: leadName || 'Prospective Client',
+    siteDetails: buildSiteDetails(siteIntake),
   }
 }
 
@@ -1848,6 +1960,9 @@ function runEstimatorSmokeTests() {
   })
   console.assert(Boolean(kitchenMinimumEstimate && kitchenMinimumEstimate.low >= 30000), 'kitchen estimate should never drop below project floor')
   console.assert(Boolean(kitchenMinimumEstimate && kitchenMinimumEstimate.high >= 36000), 'kitchen estimate max should maintain minimum spread above floor')
+  if (!kitchenMinimumEstimate || kitchenMinimumEstimate.low !== 40000 || kitchenMinimumEstimate.high !== 60500) {
+    throw new Error(`kitchen value package should include the 2% permits allowance (got ${kitchenMinimumEstimate?.low}–${kitchenMinimumEstimate?.high})`)
+  }
 
   const bathroomMinimumEstimate = calculateEstimate(getProject('bathroom'), '', {
     bathroomType: 'half_bath',
@@ -1884,6 +1999,29 @@ function runEstimatorSmokeTests() {
     siteDifficulty: 'easy_access',
   })
   console.assert(Boolean(additionMinimumEstimate && additionMinimumEstimate.low >= 52000), 'addition estimate should never drop below project floor')
+  const additionWithoutLegacyPermit = calculateEstimate(getProject('addition'), '', {
+    additionType: 'bedroom_addition',
+    additionSize: 'under_200',
+    finishLevel: 'basic_builder_grade',
+    plumbingScope: 'no_plumbing',
+    hvacScope: 'no_extension',
+    structuralScope: 'simple_slab',
+    exteriorScope: 'simple_roof_tie_in',
+    matchQuality: 'basic_match',
+    siteDifficulty: 'easy_access',
+  })
+  if (
+    !additionMinimumEstimate ||
+    !additionWithoutLegacyPermit ||
+    additionMinimumEstimate.low !== additionWithoutLegacyPermit.low ||
+    additionMinimumEstimate.high !== additionWithoutLegacyPermit.high
+  ) {
+    throw new Error('legacy addition permit/design packages must not change the range; permits are a uniform 2% allowance')
+  }
+  const allowanceSample = applyPermitsAndPlansAllowance(100000, 150000)
+  if (allowanceSample.low !== 102000 || allowanceSample.high !== 153000) {
+    throw new Error('permits allowance should be 2% of the project total')
+  }
 
   const kitchenDrivers = getKitchenKeyDrivers({
     size: '150_250',
@@ -2061,6 +2199,46 @@ function SelectCard({ active, className = '', children, ...props }: React.Button
   )
 }
 
+function ChoiceChips({
+  legend,
+  hint,
+  options,
+  value,
+  onChange,
+}: {
+  legend: string
+  hint?: string
+  options: readonly { value: string; label: string }[]
+  value: string
+  onChange: (value: string) => void
+}) {
+  const hintId = hint ? `${legend.replace(/\s+/g, '-').toLowerCase()}-hint` : undefined
+  return (
+    <fieldset className="site-prep-field">
+      <legend>
+        {legend} <span className="req req-optional">optional</span>
+      </legend>
+      {hint ? <p className="site-prep-hint" id={hintId}>{hint}</p> : null}
+      <div className="results-chip-group" role="group" aria-label={legend} aria-describedby={hintId}>
+        {options.map((option) => {
+          const active = value === option.value
+          return (
+            <button
+              key={option.value}
+              type="button"
+              className={`results-chip${active ? ' is-active' : ''}`}
+              aria-pressed={active}
+              onClick={() => onChange(active ? '' : option.value)}
+            >
+              {option.label}
+            </button>
+          )
+        })}
+      </div>
+    </fieldset>
+  )
+}
+
 function OptionCards({
   project,
   tier,
@@ -2107,6 +2285,7 @@ export default function App() {
   const [projectId, setProjectId] = useState('')
   const [tier, setTier] = useState('')
   const [answers, setAnswers] = useState<Record<string, string>>({})
+  const [siteIntake, setSiteIntake] = useState<SiteIntake>(EMPTY_SITE_INTAKE)
   const [lead, setLead] = useState({ fullName: '', email: '', phone: '', notes: '' })
   const [consultationForm, setConsultationForm] = useState({
     fullName: '',
@@ -2137,8 +2316,8 @@ export default function App() {
   const activeQuestions = useMemo(() => getAllQuestions(project, tier, answers), [project, tier, answers])
   const estimate = useMemo(() => calculateEstimate(project, tier, answers), [project, tier, answers])
   const estimateSummary = useMemo(
-    () => buildEstimateSummary(project, tier, estimate, lead.fullName.trim()),
-    [project, tier, estimate, lead.fullName]
+    () => buildEstimateSummary(project, tier, estimate, lead.fullName.trim(), siteIntake),
+    [project, tier, estimate, lead.fullName, siteIntake]
   )
   const bathroomHasFallbackSelections = useMemo(() => hasBathroomFallbackSelections(answers), [answers])
   const suiteHasFallbackSelections = useMemo(() => hasSuiteFallbackSelections(answers), [answers])
@@ -2154,10 +2333,10 @@ export default function App() {
   const suiteFallbackConfidenceMessage = 'Some selections used typical project assumptions (such as size, utilities, or custom scope), so this range may tighten after layout and systems details are confirmed.'
   const additionConfidenceMessage = 'This range is tighter because your selections were specific. Addition size, structural scope, systems work, and finish level were all used to narrow pricing.'
   const additionFallbackConfidenceMessage = 'This range is slightly wider because a few structural or systems details were marked as Not Sure or Other. We applied practical planning assumptions to keep the estimate realistic.'
-  const stages = ['welcome', 'project', ...(requiresTierSelection ? ['tier'] : []), ...activeQuestions.map((q) => q.id), 'lead', 'results']
+  const stages = ['welcome', 'project', ...(requiresTierSelection ? ['tier'] : []), ...activeQuestions.map((q) => q.id), 'sitePrep', 'lead', 'results']
   const currentStage = stages[step] || 'welcome'
   const currentQuestion = activeQuestions.find((q) => q.id === currentStage)
-  const questionStepTotal = 1 + (requiresTierSelection ? 1 : 0) + activeQuestions.length
+  const questionStepTotal = 1 + (requiresTierSelection ? 1 : 0) + activeQuestions.length + 1
   const leadQuestionsComplete = currentStage === 'lead'
   const progress = leadQuestionsComplete ? 100 : Math.round((step / Math.max(stages.length - 1, 1)) * 100)
   const progressLabel = leadQuestionsComplete
@@ -2169,6 +2348,7 @@ export default function App() {
     if (currentStage === 'welcome') return true
     if (currentStage === 'project') return Boolean(projectId)
     if (currentStage === 'tier') return requiresTierSelection ? Boolean(tier) : true
+    if (currentStage === 'sitePrep') return true
     if (currentQuestion) return Boolean(answers[currentQuestion.id])
     if (currentStage === 'lead') return canSubmitLeadPdf
     return true
@@ -2202,6 +2382,7 @@ export default function App() {
     setProjectId('')
     setTier('')
     setAnswers({})
+    setSiteIntake(EMPTY_SITE_INTAKE)
     setLead({ fullName: '', email: '', phone: '', notes: '' })
     setConsultationError('')
     setConsultationSuccess('')
@@ -2259,6 +2440,11 @@ export default function App() {
     setProjectId(id)
     setTier('')
     setAnswers({})
+    setSiteIntake(EMPTY_SITE_INTAKE)
+  }
+
+  function updateSiteIntake(key: keyof SiteIntake, value: string) {
+    setSiteIntake((prev) => ({ ...prev, [key]: value }))
   }
 
   function handleTierSelect(nextTier: string) {
@@ -2323,13 +2509,38 @@ export default function App() {
     if (!project || !activeTier || !estimate) return
     const pdf = new jsPDF({ unit: 'pt', format: 'letter' })
     const marginX = 48
-    let y = 52
+    const bounds = {
+      ...LETTER_PDF_BOUNDS,
+      pageHeight: pdf.internal.pageSize.getHeight(),
+    }
+    let y = bounds.top
+    const continuePage = () => {
+      pdf.addPage()
+      y = bounds.top
+      pdf.setTextColor(31, 42, 55)
+    }
+    const reserve = (needed: number) => {
+      const next = advancePdfCursor(y, needed, bounds)
+      if (next.newPage) continuePage()
+    }
     const writeLine = (text: string, size = 11, gap = 18) => {
       pdf.setFont('helvetica', 'normal')
       pdf.setFontSize(size)
-      const lines = pdf.splitTextToSize(text, 520)
-      pdf.text(lines, marginX, y)
-      y += lines.length * gap
+      pdf.setTextColor(31, 42, 55)
+      const lines = pdf.splitTextToSize(text, 520) as string[]
+      for (const line of lines) {
+        reserve(gap)
+        pdf.text(line, marginX, y)
+        y += gap
+      }
+    }
+    const writeHeading = (text: string) => {
+      reserve(36)
+      pdf.setFont('helvetica', 'bold')
+      pdf.setFontSize(13)
+      pdf.setTextColor(31, 42, 55)
+      pdf.text(text, marginX, y)
+      y += 20
     }
     pdf.setFillColor(31, 42, 55)
     pdf.roundedRect(36, 28, 540, 88, 16, 16, 'F')
@@ -2363,35 +2574,23 @@ export default function App() {
     pdf.text(rangeLines, 552, y + 40, { align: 'right' })
     y += 130
     pdf.setTextColor(31, 42, 55)
-    pdf.setFont('helvetica', 'bold')
-    pdf.setFontSize(13)
-    pdf.text('Selections', marginX, y)
-    y += 20
-    estimate.summary.forEach((item) => writeLine(`${item.section} - ${item.answer}`))
+    writeHeading('Selections')
+    estimateSummary.selections.forEach((item) => writeLine(`${item.section} - ${item.answer}`))
     y += 8
-    pdf.setFont('helvetica', 'bold')
-    pdf.setFontSize(13)
-    pdf.text('Important Note', marginX, y)
-    y += 20
-    writeLine(
-      project.id === 'bathroom'
-        ? bathroomHasFallbackSelections
-          ? bathroomFallbackConfidenceMessage
-          : bathroomConfidenceMessage
-        : project.id === 'suite'
-          ? `${suiteConfidenceMessage} ${suiteHasFallbackSelections ? suiteFallbackConfidenceMessage : ''}`.trim()
+    writeHeading('Important Note')
+    const planningNote = project.id === 'bathroom'
+      ? bathroomHasFallbackSelections
+        ? bathroomFallbackConfidenceMessage
+        : bathroomConfidenceMessage
+      : project.id === 'suite'
+        ? `${suiteConfidenceMessage} ${suiteHasFallbackSelections ? suiteFallbackConfidenceMessage : ''}`.trim()
         : project.id === 'addition'
-          ? `${additionHasFallbackSelections ? additionFallbackConfidenceMessage : additionConfidenceMessage} Additions can vary based on engineering, tie-ins, and permitting, so this remains an early planning range.`
-        : 'This estimate is a planning range based on the selections above. Final pricing depends on field conditions, structural requirements, measurements, permits, engineering, and material availability.',
-      11,
-      16
-    )
+          ? `${additionHasFallbackSelections ? additionFallbackConfidenceMessage : additionConfidenceMessage} Additions can vary based on engineering, tie-ins, and site conditions, so this remains an early planning range.`
+          : 'This estimate is a planning range based on the selections above. Final pricing depends on field conditions, structural requirements, measurements, engineering, and material availability.'
+    writeLine(`${planningNote} ${PERMITS_ALLOWANCE_SENTENCE}`, 11, 16)
     if (lead.notes) {
       y += 8
-      pdf.setFont('helvetica', 'bold')
-      pdf.setFontSize(13)
-      pdf.text('Client Notes', marginX, y)
-      y += 20
+      writeHeading('Client Notes')
       writeLine(lead.notes, 11, 16)
     }
     pdf.save(`peaceful-haven-${project.id}-estimate.pdf`)
@@ -2489,6 +2688,82 @@ export default function App() {
 
   const activeTierKey = (activeTier || 'better') as TierKey
   const activeTierCopy = TIER_GATE_COPY[activeTierKey]
+  const sitePrepStep = (
+    <Card className="site-prep">
+      <div className="card-pad">
+        <div className="kicker" style={{ color: BRAND.forest }}>Site & prep</div>
+        <div className="section-title top-sm" style={{ color: BRAND.ink }}>A few details that help us plan</div>
+        <p className="section-copy">
+          All optional. Skip anything you’re not sure about — you can continue either way.
+          {estimate ? ` Your range so far is ${rangeToText([estimate.low, estimate.high])}. These answers do not change it.` : ''}
+        </p>
+        <div className="site-prep-list">
+          <ChoiceChips
+            legend="Electrical panel size"
+            hint="A photo of the panel and the meter helps us prepare. You can text or email it when we follow up."
+            options={PANEL_SIZE_OPTIONS}
+            value={siteIntake.panelSize}
+            onChange={(value) => updateSiteIntake('panelSize', value)}
+          />
+          <ChoiceChips
+            legend="Do you already have plans or drawings?"
+            hint="Peaceful Haven Homes builds from your plans. We don’t provide design services."
+            options={PLANS_OPTIONS}
+            value={siteIntake.plansStatus}
+            onChange={(value) => updateSiteIntake('plansStatus', value)}
+          />
+          <div className="site-prep-group">
+            <div className="site-prep-label" id="site-access-label">
+              Site access and slope <span className="req req-optional">optional</span>
+            </div>
+            <p className="site-prep-hint" id="site-access-hint">Slope, driveway access, and whether a dumpster can sit on site.</p>
+            <div role="group" aria-labelledby="site-access-label" aria-describedby="site-access-hint" className="site-prep-subgroups">
+              <ChoiceChips
+                legend="Slope"
+                options={SLOPE_OPTIONS}
+                value={siteIntake.siteSlope}
+                onChange={(value) => updateSiteIntake('siteSlope', value)}
+              />
+              <ChoiceChips
+                legend="Driveway access"
+                options={ACCESS_OPTIONS}
+                value={siteIntake.siteAccess}
+                onChange={(value) => updateSiteIntake('siteAccess', value)}
+              />
+              <ChoiceChips
+                legend="Room for a dumpster?"
+                options={DUMPSTER_OPTIONS}
+                value={siteIntake.dumpsterRoom}
+                onChange={(value) => updateSiteIntake('dumpsterRoom', value)}
+              />
+            </div>
+          </div>
+          <ChoiceChips
+            legend="Will you supply finishes or fixtures?"
+            hint="Cabinets, tile, plumbing fixtures, lighting, appliances — whatever you already own or plan to buy."
+            options={OWNER_SUPPLIED_OPTIONS}
+            value={siteIntake.ownerSupplied}
+            onChange={(value) => updateSiteIntake('ownerSupplied', value)}
+          />
+          <div className="site-prep-field">
+            <label className="site-prep-label" htmlFor="owner-supplied-items">
+              Which items? <span className="req req-optional">optional</span>
+            </label>
+            <textarea
+              id="owner-supplied-items"
+              className="textarea"
+              rows={3}
+              maxLength={500}
+              placeholder="Example: kitchen faucet, pendants, tile"
+              value={siteIntake.ownerSuppliedItems}
+              onChange={(event) => updateSiteIntake('ownerSuppliedItems', event.target.value)}
+            />
+          </div>
+        </div>
+      </div>
+    </Card>
+  )
+
   const leadStep = (
     <div className="gate-grid">
       <Card className="gate-range" aria-labelledby="gate-range-heading">
@@ -2531,8 +2806,8 @@ export default function App() {
               <summary>Why is this a range?</summary>
               <div className="gate-acc-body">
                 Finish brands, layout quirks, and site conditions move costs. This range is a
-                planning tool for Chattanooga-area projects—not a firm bid. A free consultation
-                turns it into a scoped quote.
+                planning tool for Chattanooga-area projects—not a firm bid. Permits and plans are
+                included as an allowance. A free consultation turns it into a scoped quote.
               </div>
             </details>
             {activeTier ? (
@@ -2634,6 +2909,7 @@ export default function App() {
         ) : null}
         <p className="results-disclaimer">
           Honest planning range for the Chattanooga / Hixson area · Not a firm bid.
+          Permits and plans are included as an allowance.
           A free consultation turns this into a scoped quote.
         </p>
         <a className="btn text-white results-hero-cta" href="#results-cta" style={{ backgroundColor: BRAND.ink }}>
@@ -2770,14 +3046,14 @@ export default function App() {
         </p>
       </section>
 
-      {estimate.summary.length ? (
+      {estimateSummary.selections.length ? (
         <details className="results-selections">
           <summary>
             Your selections
-            <span className="results-selections-count">{estimate.summary.length} answers</span>
+            <span className="results-selections-count">{estimateSummary.selections.length} answers</span>
           </summary>
           <div className="results-selections-body">
-            {estimate.summary.map((item, index) => (
+            {estimateSummary.selections.map((item, index) => (
               <div key={`${item.section}-${item.answer}-${index}`} className="results-selection-row">
                 <div className="results-selection-label">{item.section}</div>
                 <div className="results-selection-value">{item.answer}</div>
@@ -2841,6 +3117,7 @@ export default function App() {
   let stepContent: React.ReactNode = welcome
   if (currentStage === 'project') stepContent = projectStep
   else if (currentStage === 'tier') stepContent = tierStep
+  else if (currentStage === 'sitePrep') stepContent = sitePrepStep
   else if (currentStage === 'lead') stepContent = leadStep
   else if (currentStage === 'results') stepContent = resultsStep
   else if (currentQuestion) stepContent = questionStep
